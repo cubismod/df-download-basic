@@ -17,6 +17,9 @@
 #   DF_QUEUE=true      Enable queue mode (add URLs to queue file instead of downloading)
 #   DF_QUEUE_FILE      Path to queue file (defaults to $HOME/.df_queue)
 #   DF_HASH_FILE       Path to hash registry file (defaults to $HOME/.df_hash_registry)
+#   DF_RETRIES         Number of retries after the initial attempt (default: 3)
+#   DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
+#   DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
 #
 set -euo pipefail
 
@@ -81,6 +84,17 @@ DF_QUEUE_FILE="${DF_QUEUE_FILE:-${HOME:-.}/.df_queue}"
 # Hash registry configuration
 DF_HASH_FILE="${DF_HASH_FILE:-${HOME:-.}/df_hash_registry}"
 
+# Retry configuration (transport failures only; permanent HTTP errors fail fast)
+DF_RETRIES="${DF_RETRIES:-3}"
+DF_RETRY_DELAY="${DF_RETRY_DELAY:-2}"
+DF_TIMEOUT="${DF_TIMEOUT:-30}"
+for var_name in DF_RETRIES DF_RETRY_DELAY DF_TIMEOUT; do
+  if ! [[ "${!var_name}" =~ ^[0-9]+$ ]]; then
+    gum_error "Invalid ${var_name}: ${!var_name} (expected a non-negative integer)"
+    exit 1
+  fi
+done
+
 # Ensure download dir exists
 mkdir -p -- "$DF_DOWNLOAD_DIR"
 
@@ -102,6 +116,9 @@ Environment Variables:
   DF_QUEUE=true      Enable queue mode (add URLs to queue file instead of downloading)
   DF_QUEUE_FILE      Path to queue file (defaults to \$HOME/.df_queue)
   DF_HASH_FILE       Path to hash registry file (defaults to \$HOME/.df_hash_registry)
+  DF_RETRIES         Number of retries after the initial attempt (default: 3)
+  DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
+  DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
 
 Examples:
   DF_DOWNLOAD_DIR=\$PWD/downloads $(basename "$0") -f \"https://example.com/video.mp4?secure=...\"
@@ -126,6 +143,9 @@ Environment Variables:
   DF_QUEUE=true      Enable queue mode (add URLs to queue file instead of downloading)
   DF_QUEUE_FILE      Path to queue file (defaults to \$HOME/.df_queue)
   DF_HASH_FILE       Path to hash registry file (defaults to \$HOME/.df_hash_registry)
+  DF_RETRIES         Number of retries after the initial attempt (default: 3)
+  DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
+  DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
 
 Examples:
   DF_DOWNLOAD_DIR=\$PWD/downloads $(basename "$0") -f "https://example.com/video.mp4?secure=..."
@@ -277,6 +297,70 @@ unique_path() {
     ((i++))
   done
   printf '%s' "$candidate"
+}
+
+# Return 0 for transient wget failures that warrant a retry.
+is_transient_wget_error() {
+  local rc="$1"
+  local output="$2"
+  local status
+
+  case "$rc" in
+    4)
+      # Network failure: DNS, connection refused/reset, timeouts, truncated transfer.
+      return 0
+      ;;
+    8)
+      # Server error response; wget does not retry HTTP statuses itself.
+      status="$(printf '%s\n' "$output" | sed -nE 's/.*ERROR ([0-9]{3}):.*/\1/p' | tail -n 1 || true)"
+      case "$status" in
+        408|425|429|5[0-9][0-9])
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# Download with bounded retries and exponential backoff for transport failures.
+wget_with_retries() {
+  local dest="$1"
+  local url="$2"
+  local attempt=1
+  local delay="$DF_RETRY_DELAY"
+  local rc=0
+  local output
+
+  while true; do
+    rc=0
+    if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
+      output="$(wget --tries=1 --timeout="$DF_TIMEOUT" -c -O "$dest" -- "$url" 2>&1)" || rc=$?
+    else
+      # Show live wget progress while still capturing output for status classification.
+      output="$(wget --tries=1 --timeout="$DF_TIMEOUT" -c -O "$dest" -- "$url" 2>&1 | tee /dev/stderr)" || rc=$?
+    fi
+
+    if [[ "$rc" -eq 0 ]]; then
+      return 0
+    fi
+
+    if ! is_transient_wget_error "$rc" "$output" || (( attempt > DF_RETRIES )); then
+      gum_error "wget failed (exit $rc) after $attempt attempt(s) for: $dest"
+      if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
+        printf '%s\n' "$output" >&2
+      fi
+      return "$rc"
+    fi
+
+    gum_error "Transient download error (exit $rc); retrying in ${delay}s (attempt $((attempt + 1))/$((DF_RETRIES + 1)))..."
+    sleep "$delay"
+    delay=$((delay * 2))
+    if (( delay > 30 )); then
+      delay=30
+    fi
+    attempt=$((attempt + 1))
+  done
 }
 
 # Global option: foreground or background
@@ -446,10 +530,12 @@ download_one() {
   # Determine the canonical destination path (preserve original filename if possible)
   local candidate="$DF_DOWNLOAD_DIR/$sanitized"
   local dest
+  local dest_existed=0
 
   if [[ -e "$candidate" ]]; then
     gum_info "Found existing file: $candidate"
     dest="$candidate"
+    dest_existed=1
   else
     # No existing file with the canonical name; pick a unique path to avoid collisions
     dest="$(unique_path "$DF_DOWNLOAD_DIR" "$sanitized")"
@@ -484,16 +570,13 @@ download_one() {
   if [[ "$FOREGROUND" -eq 1 ]]; then
     gum_info "Downloading (foreground) -> $dest"
     if command -v wget >/dev/null 2>&1; then
-      # Show progress; wget will output progress to terminal.
-      # In processor mode, suppress verbose output
-      if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
-        wget -q -c -O "$dest" -- "$url"
-      else
-        wget -c --show-progress -O "$dest" -- "$url"
-      fi
-      local rc=$?
+      local rc=0
+      wget_with_retries "$dest" "$url" || rc=$?
       if [[ $rc -ne 0 ]]; then
-        gum_error "wget failed for: $dest (exit $rc)"
+        # Remove any partial file we created; leave pre-existing files untouched
+        if [[ "$dest_existed" -eq 0 ]]; then
+          rm -f -- "$dest"
+        fi
         return 1
       fi
       gum_info "Completed -> $dest"
@@ -512,7 +595,10 @@ download_one() {
     fi
   else
     gum_info "Queuing (background) -> $dest"
-    wget -c -b -O "$dest" -- "$url" >/dev/null 2>&1 || {
+    wget -c -b \
+      --tries="$((DF_RETRIES + 1))" --waitretry="$DF_RETRY_DELAY" --timeout="$DF_TIMEOUT" \
+      --retry-connrefused \
+      -O "$dest" -- "$url" >/dev/null 2>&1 || {
       gum_error "Failed to start wget for destination: $dest"
       return 1
     }
@@ -535,11 +621,8 @@ if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
 
   gum_info "Processing queue from: $DF_QUEUE_FILE"
 
-  # Create a temporary file for the updated queue
-  temp_queue="$(mktemp)"
-  trap 'rm -f "$temp_queue"' EXIT
-
-  # Process each URL in the queue
+  # Process each URL in the queue. Failed URLs (including incorrect/expired URLs)
+  # are dropped from the queue rather than requeued.
   while IFS= read -r url || [[ -n "$url" ]]; do
     url="${url#"${url%%[![:space:]]*}"}"
     url="${url%"${url##*[![:space:]]}"}"
@@ -557,14 +640,8 @@ if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
     fi
   done < "$DF_QUEUE_FILE"
 
-  # Replace the queue file with the updated version
-  if [[ -s "$temp_queue" ]]; then
-    mv "$temp_queue" "$DF_QUEUE_FILE"
-    gum_info "Queue processing complete. Remaining items in queue."
-  else
-    rm -f "$DF_QUEUE_FILE" "$temp_queue"
-    gum_info "Queue processing complete. Queue is now empty."
-  fi
+  rm -f "$DF_QUEUE_FILE"
+  gum_info "Queue processing complete. Queue is now empty."
 
   exit 0
 fi
