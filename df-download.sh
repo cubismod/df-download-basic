@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
 # Downloader that strips URL query strings from the output filename,
-# queues background downloads with wget, optionally shows foreground progress,
+# queues background downloads with curl, optionally shows foreground progress,
 # and prompts (using gum if available) to redownload if the file already exists.
 #
 # Usage:
 #   DF_DOWNLOAD_DIR=/path/to/dir ./df-download.sh [OPTIONS] [URL]...
 #
 # Options:
-#   -f, --foreground   Show wget progress in the foreground (no backgrounding)
+#   -f, --foreground   Show curl progress in the foreground (no backgrounding)
 #   --processor        Process the queue file (download queued videos)
 #   --dedup            Scan download directory and hardlink duplicate files
 #   -h, --help         Show help
@@ -19,7 +19,7 @@
 #   DF_HASH_FILE       Path to hash registry file (defaults to $HOME/.df_hash_registry)
 #   DF_RETRIES         Number of retries after the initial attempt (default: 3)
 #   DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
-#   DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
+#   DF_TIMEOUT         Per-attempt curl timeout in seconds (default: 30)
 #
 set -euo pipefail
 
@@ -107,7 +107,7 @@ The script strips the query string when creating the local filename and never pr
 the full URL (including query) to stdout.
 
 Options:
-  -f, --foreground   Show wget progress in foreground (do not background)
+  -f, --foreground   Show curl progress in foreground (do not background)
   --processor        Process the queue file (download queued videos)
   --dedup            Scan download directory and hardlink duplicate files
   -h, --help         Show this help and exit
@@ -118,7 +118,7 @@ Environment Variables:
   DF_HASH_FILE       Path to hash registry file (defaults to \$HOME/.df_hash_registry)
   DF_RETRIES         Number of retries after the initial attempt (default: 3)
   DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
-  DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
+  DF_TIMEOUT         Per-attempt curl timeout in seconds (default: 30)
 
 Examples:
   DF_DOWNLOAD_DIR=\$PWD/downloads $(basename "$0") -f \"https://example.com/video.mp4?secure=...\"
@@ -134,7 +134,7 @@ The script strips the query string when creating the local filename and never pr
 the full URL (including query) to stdout.
 
 Options:
-  -f, --foreground   Show wget progress in foreground (do not background)
+  -f, --foreground   Show curl progress in foreground (do not background)
   --processor        Process the queue file (download queued videos)
   --dedup            Scan download directory and hardlink duplicate files
   -h, --help         Show this help and exit
@@ -145,7 +145,7 @@ Environment Variables:
   DF_HASH_FILE       Path to hash registry file (defaults to \$HOME/.df_hash_registry)
   DF_RETRIES         Number of retries after the initial attempt (default: 3)
   DF_RETRY_DELAY     Initial backoff in seconds, doubles per retry (default: 2)
-  DF_TIMEOUT         Per-attempt wget timeout in seconds (default: 30)
+  DF_TIMEOUT         Per-attempt curl timeout in seconds (default: 30)
 
 Examples:
   DF_DOWNLOAD_DIR=\$PWD/downloads $(basename "$0") -f "https://example.com/video.mp4?secure=..."
@@ -299,20 +299,19 @@ unique_path() {
   printf '%s' "$candidate"
 }
 
-# Return 0 for transient wget failures that warrant a retry.
-is_transient_wget_error() {
+# Return 0 for transient curl failures that warrant a retry.
+is_transient_curl_error() {
   local rc="$1"
   local output="$2"
   local status
-
   case "$rc" in
-    4)
-      # Network failure: DNS, connection refused/reset, timeouts, truncated transfer.
+    7|18|28|33|35|52|56)
+      # Connect failure, partial transfer, timeout, range error, TLS/recv failure.
       return 0
       ;;
-    8)
-      # Server error response; wget does not retry HTTP statuses itself.
-      status="$(printf '%s\n' "$output" | sed -nE 's/.*ERROR ([0-9]{3}):.*/\1/p' | tail -n 1 || true)"
+    22)
+      # HTTP >= 400 with -f: retry 408/425/429/5xx only.
+      status="$(printf '%s\n' "$output" | sed -nE 's/.*returned error: ([0-9]{3}).*/\1/p' | tail -n 1 || true)"
       case "$status" in
         408|425|429|5[0-9][0-9])
           return 0
@@ -324,29 +323,32 @@ is_transient_wget_error() {
 }
 
 # Download with bounded retries and exponential backoff for transport failures.
-wget_with_retries() {
+# Uses curl (HTTP/2 + modern TLS via libcurl) because signed CDN links may reject
+# wget's HTTP/1.1-only requests or Wget/ user agent with 403.
+curl_with_retries() {
   local dest="$1"
   local url="$2"
   local attempt=1
   local delay="$DF_RETRY_DELAY"
   local rc=0
   local output
+  local -a curl_args=(-fsSL -C - --connect-timeout "$DF_TIMEOUT" -o "$dest" -- "$url")
 
   while true; do
     rc=0
     if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
-      output="$(wget --tries=1 --timeout="$DF_TIMEOUT" -c -O "$dest" -- "$url" 2>&1)" || rc=$?
+      output="$(curl "${curl_args[@]}" 2>&1)" || rc=$?
     else
-      # Show live wget progress while still capturing output for status classification.
-      output="$(wget --tries=1 --timeout="$DF_TIMEOUT" -c -O "$dest" -- "$url" 2>&1 | tee /dev/stderr)" || rc=$?
+      # Show live curl progress while still capturing output for status classification.
+      output="$(curl "${curl_args[@]}" 2>&1 | tee /dev/stderr)" || rc=$?
     fi
 
     if [[ "$rc" -eq 0 ]]; then
       return 0
     fi
 
-    if ! is_transient_wget_error "$rc" "$output" || (( attempt > DF_RETRIES )); then
-      gum_error "wget failed (exit $rc) after $attempt attempt(s) for: $dest"
+    if ! is_transient_curl_error "$rc" "$output" || (( attempt > DF_RETRIES )); then
+      gum_error "curl failed (exit $rc) after $attempt attempt(s) for: $dest"
       if [[ "$PROCESSOR_MODE" -eq 1 ]]; then
         printf '%s\n' "$output" >&2
       fi
@@ -566,12 +568,12 @@ download_one() {
 
   gum_info "Destination: $dest"
 
-  # Start wget either in foreground or background
+  # Start curl either in foreground or background
   if [[ "$FOREGROUND" -eq 1 ]]; then
     gum_info "Downloading (foreground) -> $dest"
-    if command -v wget >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1; then
       local rc=0
-      wget_with_retries "$dest" "$url" || rc=$?
+      curl_with_retries "$dest" "$url" || rc=$?
       if [[ $rc -ne 0 ]]; then
         # Remove any partial file we created; leave pre-existing files untouched
         if [[ "$dest_existed" -eq 0 ]]; then
@@ -590,18 +592,13 @@ download_one() {
 
       return 0
     else
-      gum_error "wget not found on PATH"
+      gum_error "curl not found on PATH"
       return 1
     fi
   else
     gum_info "Queuing (background) -> $dest"
-    wget -c -b \
-      --tries="$((DF_RETRIES + 1))" --waitretry="$DF_RETRY_DELAY" --timeout="$DF_TIMEOUT" \
-      --retry-connrefused \
-      -O "$dest" -- "$url" >/dev/null 2>&1 || {
-      gum_error "Failed to start wget for destination: $dest"
-      return 1
-    }
+    curl -fsSL -C - --connect-timeout "$DF_TIMEOUT" \
+      -o "$dest" -- "$url" >/dev/null 2>&1 &
     gum_info "Queued -> $dest"
     return 0
   fi
@@ -697,5 +694,5 @@ if [[ "$DF_QUEUE" == "true" ]]; then
   gum_info "All URLs queued to: $DF_QUEUE_FILE"
   gum_info "Run with --processor to process the queue."
 else
-  gum_info "All requests processed. For background downloads check wget-log*; foreground downloads printed above."
+  gum_info "All requests processed. For background downloads, check the destination files."
 fi

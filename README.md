@@ -4,7 +4,7 @@ This is a small shell script to assist with downloading [Digital Foundry videos]
 
 ## Requirements
 * [Gum](https://github.com/charmbracelet/gum)
-* wget
+* curl
 
 ## Usage
 1. Set your download directory as an environment variable `DF_DOWNLOAD_DIR`.
@@ -24,5 +24,7 @@ Downloads retry transient transport failures (network/DNS errors, connection res
 | --- | --- | --- |
 | `DF_RETRIES` | `3` | Number of retries after the initial attempt |
 | `DF_RETRY_DELAY` | `2` | Initial backoff in seconds (doubles per retry, capped at 30s) |
-| `DF_TIMEOUT` | `30` | Per-attempt wget timeout in seconds |
+| `DF_TIMEOUT` | `30` | Per-attempt curl connect timeout in seconds |
+
+Downloads use curl (HTTP/2 and modern TLS via libcurl) rather than wget, whose HTTP/1.1-only requests and `Wget/` user agent can be rejected with HTTP 403 by the video CDN.
 
